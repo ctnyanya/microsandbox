@@ -29,7 +29,7 @@ expect "new CLI without the scope still works with an old runtime" 0 'started' \
   env MSB_PATH="$OLD_MSB" msb run --name old-runtime-default --replace "${SECRET[@]}" "$IMAGE" -- echo started
 expect "old CLI refuses the flag" nonzero 'tls-intercept-scope' \
   env MSB_PATH="$OLD_MSB" "$OLD_MSB" run --name old-flag --replace "${SECRET[@]}" --tls-intercept-scope secret-hosts "$IMAGE" -- true
-expect "old CLI refuses the configuration file" nonzero 'intercept_scope' \
+expect "old CLI refuses the configuration file" nonzero 'invalid sandbox configuration' \
   env MSB_PATH="$OLD_MSB" "$OLD_MSB" run --name old-yaml --replace --conf "$OLD/new.yaml" -- true
 expect "new CLI accepts the configuration file" 0 'started' \
   msb run --name new-yaml --replace --conf "$OLD/new.yaml" -- echo started

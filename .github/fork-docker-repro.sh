@@ -25,7 +25,8 @@ c() {
   label=$1; shift
   body=$(docker run --rm $CA curlimages/curl -sS -m 25 --retry 3 --retry-connrefused -w '\nhttp=%{http_code}' "$@" 2>/tmp/err)
   code=$?
-  echo "RESULT $label: exit=$code $(echo "$body" | tail -1) auth=$(echo "$body" | grep -i '"authorization"' | sed 's/^ *//; s/,$//' | head -1) $(grep -m1 -o 'curl: .*' /tmp/err | cut -c1-90)"
+  got=$(echo "$body" | sed -n 's/.*Bearer \([^"]*\)".*/\1/p' | head -1)
+  echo "RESULT $label: exit=$code $(echo "$body" | tail -1) got=${got:--} $(grep -m1 -o 'curl: .*' /tmp/err | cut -c1-90)"
 }
 with_ca() { CA="-v /.msb/tls/ca.pem:/msb.pem:ro -e CURL_CA_BUNDLE=/msb.pem"; "$@"; CA=; }
 AUTH="Authorization: Bearer ${DUMMY_TOKEN:-none}"
@@ -41,10 +42,13 @@ run() { # NAME GUEST_COMMANDS [msb options]
   msb rm -f "$name" >/dev/null 2>&1
 }
 
-check() { # DESCRIPTION LOG LABEL REGEX [FORBIDDEN]
+check() { # DESCRIPTION LOG LABEL REGEX
   local line
   line=$(grep -m1 "^RESULT $3:" "$WORK/$2.log" | tr -d '\r')
-  if [[ $line =~ $4 ]] && { [[ -z ${5:-} ]] || [[ $line != *"$5"* ]]; }; then
+  # Name what the site received, so the log needs no token-like text.
+  line=${line//got=$DUMMY_TOKEN/got=REAL-VALUE}
+  line=${line//'got=$MSB_DUMMY_TOKEN'/got=PLACEHOLDER}
+  if [[ $line =~ $4 ]]; then
     echo "PASS  $1"
   else
     echo "FAIL  $1"; FAILED=1
@@ -67,7 +71,8 @@ run a-no-secret "$WIKI"
 run b-secret "$WIKI" "${SECRET[@]}"
 run c-scope "$WIKI
 $OTHER
-$SECRET_HOST" "${SECRET[@]}" "${SCOPE[@]}"
+$SECRET_HOST
+$ESCAPES" "${SECRET[@]}" "${SCOPE[@]}"
 run d-strict-list "$WIKI" "${SECRET[@]}" "${ALLOW[@]}"
 run e-strict-list-scope "$WIKI
 $SECRET_HOST" "${SECRET[@]}" "${ALLOW[@]}" "${SCOPE[@]}"
@@ -83,17 +88,22 @@ echo "[b] unrelated secret, default scope: the reported problem"
 check "container gets a certificate error" b-secret wiki "$CERT"
 echo "[c] unrelated secret, scope secret-hosts"
 check "container reaches another site" c-scope wiki "$OK"
-check "another site gets the placeholder, not the secret" c-scope other "$OK.*MSB_DUMMY_TOKEN" "$DUMMY_TOKEN"
+check "another site gets the placeholder, not the secret" c-scope other "$OK got=PLACEHOLDER"
 check "the secret host is still inspected" c-scope secret-own-ca "$CERT"
-check "the secret host gets the secret" c-scope secret "$OK.*$DUMMY_TOKEN"
+check "the secret host gets the secret" c-scope secret "$OK got=REAL-VALUE"
+echo "    controls: without an allow list, the requests that [f] must block do connect"
+check "a site off the list" c-scope off-list "$OK"
+check "its address without DNS" c-scope off-list-ip "$OK"
+check "a listed name at another address" c-scope lie-about-name 'exit=0 http=[1-5]'
+check "another name at a listed address" c-scope off-list-name-allowed-ip 'exit=0 http=[1-5]'
 echo "[d] allow list, strict, default scope"
 check "container gets a certificate error" d-strict-list wiki "$CERT"
 echo "[e] allow list, strict, scope secret-hosts: strict is not relaxed"
 check "container still gets a certificate error" e-strict-list-scope wiki "$CERT"
-check "the secret host gets the secret" e-strict-list-scope secret "$OK.*$DUMMY_TOKEN"
+check "the secret host gets the secret" e-strict-list-scope secret "$OK got=REAL-VALUE"
 echo "[f] allow list, --net-strict false, scope secret-hosts"
 check "container reaches a listed site" f-list-scope wiki "$OK"
-check "the secret host gets the secret" f-list-scope secret "$OK.*$DUMMY_TOKEN"
+check "the secret host gets the secret" f-list-scope secret "$OK got=REAL-VALUE"
 check "a site off the list is blocked" f-list-scope off-list "$BLOCKED"
 check "its address without DNS is blocked" f-list-scope off-list-ip "$BLOCKED"
 check "a listed name at another address is blocked" f-list-scope lie-about-name "$BLOCKED"
