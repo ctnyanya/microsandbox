@@ -2961,6 +2961,11 @@ pub struct TlsConfig {
     #[serde(default)]
     pub bypass: Vec<String>,
 
+    /// Which hosts on the intercepted ports are inspected. Omitted when it is
+    /// the default, so configurations that do not use it keep their encoding.
+    #[serde(default, skip_serializing_if = "TlsInterceptScope::is_all")]
+    pub intercept_scope: TlsInterceptScope,
+
     /// Whether to verify the upstream server's TLS certificate.
     #[serde(default = "default_true")]
     pub verify_upstream: bool,
@@ -2992,6 +2997,21 @@ pub struct TlsConfig {
     /// Per-domain certificate cache configuration.
     #[serde(default)]
     pub cache: CertCacheConfig,
+}
+
+/// Which hosts TLS interception inspects on the intercepted ports.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[serde(rename_all = "kebab-case")]
+pub enum TlsInterceptScope {
+    /// Inspect every host that is not bypassed.
+    #[default]
+    All,
+    /// Inspect only hosts that a secret allows, and pass other hosts through
+    /// by SNI. Connections without SNI, and connections that strict hostname
+    /// policy must verify, are still inspected.
+    SecretHosts,
 }
 
 /// Certificate authority configuration for TLS interception.
@@ -3054,12 +3074,20 @@ pub struct ScopedVerifyUpstream {
     pub verify: bool,
 }
 
+impl TlsInterceptScope {
+    /// Whether every host that is not bypassed is inspected.
+    pub fn is_all(&self) -> bool {
+        matches!(self, Self::All)
+    }
+}
+
 impl Default for TlsConfig {
     fn default() -> Self {
         Self {
             enabled: false,
             intercepted_ports: default_intercepted_ports(),
             bypass: Vec::new(),
+            intercept_scope: TlsInterceptScope::All,
             verify_upstream: true,
             block_quic_on_intercept: true,
             upstream_ca_cert: Vec::new(),
@@ -3458,6 +3486,25 @@ mod tests {
             violation_action: None,
             require_tls_identity,
         }
+    }
+
+    // Older runtimes and saved configurations know nothing about the scope, so
+    // only a configuration that uses it may change its encoding.
+    #[test]
+    fn default_tls_intercept_scope_is_not_encoded() {
+        let encoded = serde_json::to_value(TlsConfig::default()).unwrap();
+        assert!(encoded.get("intercept_scope").is_none(), "{encoded}");
+        let decoded: TlsConfig = serde_json::from_value(encoded).unwrap();
+        assert_eq!(decoded.intercept_scope, TlsInterceptScope::All);
+
+        let narrowed = TlsConfig {
+            intercept_scope: TlsInterceptScope::SecretHosts,
+            ..Default::default()
+        };
+        let encoded = serde_json::to_value(narrowed).unwrap();
+        assert_eq!(encoded["intercept_scope"], "secret-hosts");
+        let decoded: TlsConfig = serde_json::from_value(encoded).unwrap();
+        assert_eq!(decoded.intercept_scope, TlsInterceptScope::SecretHosts);
     }
 
     fn tmpfs_mount(guest: &str) -> VolumeMount {

@@ -107,6 +107,11 @@ pub struct LaunchCapabilities {
     #[serde(default)]
     pub http_connect_proxy_auth: bool,
 
+    /// TLS interception honors `network.tls.intercept_scope`. Older runtimes omit this
+    /// capability and would silently intercept every host.
+    #[serde(default)]
+    pub tls_intercept_scope: bool,
+
     /// The launch field `guest_clock` is honored by the runtime.
     /// Older runtimes omit this capability.
     #[serde(default)]

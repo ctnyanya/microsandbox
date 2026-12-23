@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     Action, Destination, Direction, HostPattern, HttpDenyResponseFormat, PortProtocol, Protocol,
-    SecretViolationAction,
+    SecretViolationAction, TlsInterceptScope,
 };
 
 use super::SavedValue;
@@ -202,6 +202,10 @@ pub struct SavedTlsConfig {
     pub intercepted_ports: Vec<u16>,
     /// Ordered hostname bypass patterns; not saved consent to bypass inspection.
     pub bypass: Vec<String>,
+    /// Hosts selected for inspection; a narrowed scope is a recorded relaxation.
+    /// Omitted for the default, which is also what every earlier capture means.
+    #[serde(default, skip_serializing_if = "TlsInterceptScope::is_all")]
+    pub intercept_scope: TlsInterceptScope,
     /// Global upstream verification policy; false is a recorded relaxation.
     pub verify_upstream: bool,
     /// Whether intercepted ports also block QUIC bypass.

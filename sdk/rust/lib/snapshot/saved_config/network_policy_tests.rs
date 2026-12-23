@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 use microsandbox_types::snapshot::saved_config::*;
 use microsandbox_types::{
     DnsConfigPatch, HttpConfigPatch, NetworkPolicy, NetworkRateLimiterConfigPatch, NetworkSpec,
-    NetworkSpecPatch, TlsConfigPatch,
+    NetworkSpecPatch, TlsConfigPatch, TlsInterceptScope,
 };
 use serde_json::{Value, json};
 
@@ -185,6 +185,7 @@ fn saved_relaxations_need_each_field_approval_and_explicit_choices_only_mask_the
     tls.enabled = false;
     tls.intercepted_ports = vec![];
     tls.bypass = vec!["SENTINEL.example".into()];
+    tls.intercept_scope = TlsInterceptScope::SecretHosts;
     tls.verify_upstream = false;
     tls.block_quic_on_intercept = false;
     tls.scoped_verify_upstream = vec![SavedScopedVerification {
@@ -192,13 +193,18 @@ fn saved_relaxations_need_each_field_approval_and_explicit_choices_only_mask_the
         verify: false,
     }];
     let selected = select(&saved, &NetworkSpecPatch::new());
-    assert_eq!(selected.required_approvals.len(), 8);
+    assert_eq!(selected.required_approvals.len(), 9);
     let patch = NetworkSpecPatch::new()
         .strict(false)
         .dns(DnsConfigPatch::new().rebind_protection(true))
         .tls(TlsConfigPatch::new().verify_upstream(false).bypass(vec![]));
     let selected = select(&saved, &patch);
-    assert_eq!(selected.required_approvals.len(), 4);
+    assert_eq!(selected.required_approvals.len(), 5);
+    assert!(
+        selected
+            .required_approvals
+            .contains(&NetworkPolicyApproval::NarrowedTlsInterceptScope)
+    );
     assert!(
         !selected
             .required_approvals

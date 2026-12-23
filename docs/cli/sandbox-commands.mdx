@@ -109,6 +109,7 @@ Common flags:
 | `--net-strict[=BOOL]` | Enabled by default; use `--net-strict false` to opt out. Require hostname-based network allows to use inspectable request authority. Non-intercepted HTTPS fails closed when only a hostname rule allows it |
 | `--tls-intercept` | Enable TLS interception for HTTPS traffic |
 | `--tls-intercept-port` | TCP port to apply TLS interception on (default: `443`). Repeatable; enables TLS interception and replaces `network.tls.intercepted_ports` |
+| `--tls-intercept-scope` | Hosts to inspect: `all` (default) or `secret-hosts`. Enables TLS interception. See [Interception scope](/networking/tls#interception-scope) |
 | `--proxy` | Route eligible outbound traffic through an `http://IP:PORT`, `socks4://IP:PORT`, or `socks5://IP:PORT` proxy. Local-only. See [Proxies](#outbound-proxy) |
 | `--socks4-user-id` | Optional SOCKS4 user ID. Requires a `socks4://` proxy |
 | `--socks5-username`, `--socks5-password-env`, `--socks5-password-store` | SOCKS5 username and exactly one password source: a host environment variable or a host secret-store reference |

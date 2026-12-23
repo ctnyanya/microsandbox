@@ -97,7 +97,7 @@ pub use sandbox::{
     DnsConfigPatch, HostPattern, HttpConnectCredentials, InterfaceOverridesPatch, Nameserver,
     NetworkAction, NetworkPolicy, NetworkProfile, NetworkRateLimiterConfigPatch, NetworkRule,
     OutboundProxy, PublishedPort, SecretSubstitution, SecretViolationAction, SecretsConfigPatch,
-    Socks5Credentials, TlsConfigPatch,
+    Socks5Credentials, TlsConfigPatch, TlsInterceptScope,
 };
 pub use sandbox::{
     ExecOutput, ExternalMountRestorePolicy, ExternalMountWarning, MAX_HOSTNAME_BYTES,

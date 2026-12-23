@@ -1103,6 +1103,14 @@ Skip TLS interception for hosts matching this glob (e.g. `"*.internal.corp"`). U
   </div>
 </div>
 
+#### <span className="msb-recv">tls.</span><span className="msb-hn">intercept_scope()</span>
+
+```rust
+fn intercept_scope(self, scope: TlsInterceptScope) -> Self
+```
+
+Which hosts on the intercepted ports are inspected. Default: `TlsInterceptScope::All`. `TlsInterceptScope::SecretHosts` inspects only hosts that a secret allows. See [Interception scope](/networking/tls#interception-scope).
+
 #### <span className="msb-recv">tls.</span><span className="msb-hn">intercepted_ports()</span>
 
 <Tooltip tip="TLS interception and host-CA trust are not available on our managed cloud."><span className="msb-badge-local">Local-only <Icon icon="circle-info" size={11} /></span></Tooltip>
