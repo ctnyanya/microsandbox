@@ -81,7 +81,7 @@ $SECRET_HOST
 $ESCAPES" "${SECRET[@]}" "${ALLOW[@]}" "${SCOPE[@]}" --net-strict false
 
 echo "=== results"
-OK='exit=0 http=200'; CERT='exit=60 '; BLOCKED='exit=(6|7|28|35|52|56) http=000'
+OK='exit=0 http=200'; CERT='exit=60 '; BLOCKED='exit=35 http=000 .*unexpected eof'
 echo "[a] no secret"
 check "container reaches another site" a-no-secret wiki "$OK"
 echo "[b] unrelated secret, default scope: the reported problem"
@@ -91,10 +91,11 @@ check "container reaches another site" c-scope wiki "$OK"
 check "another site gets the placeholder, not the secret" c-scope other "$OK got=PLACEHOLDER"
 check "the secret host is still inspected" c-scope secret-own-ca "$CERT"
 check "the secret host gets the secret" c-scope secret "$OK got=REAL-VALUE"
-echo "    controls: without an allow list, the requests that [f] must block do connect"
+echo "    controls: without an allow list, the requests that [f] must block reach the site"
+echo "    (an alert is the site's own answer to a name it does not serve)"
 check "a site off the list" c-scope off-list "$OK"
 check "its address without DNS" c-scope off-list-ip "$OK"
-check "a listed name at another address" c-scope lie-about-name 'exit=0 http=[1-5]'
+check "a listed name at another address" c-scope lie-about-name 'exit=0 http=[1-5]|alert handshake failure'
 check "another name at a listed address" c-scope off-list-name-allowed-ip 'exit=0 http=[1-5]'
 echo "[d] allow list, strict, default scope"
 check "container gets a certificate error" d-strict-list wiki "$CERT"

@@ -33,5 +33,11 @@ expect "old CLI refuses the configuration file" nonzero 'invalid sandbox configu
   env MSB_PATH="$OLD_MSB" "$OLD_MSB" run --name old-yaml --replace --conf "$OLD/new.yaml" -- true
 expect "new CLI accepts the configuration file" 0 'started' \
   msb run --name new-yaml --replace --conf "$OLD/new.yaml" -- echo started
-msb rm -f old-runtime old-runtime-default old-flag old-yaml new-yaml >/dev/null 2>&1
+expect "new CLI saves a sandbox with the scope" 0 'started' \
+  msb run --name saved-scope --replace "${SECRET[@]}" --tls-intercept-scope secret-hosts "$IMAGE" -- echo started
+msb inspect saved-scope --format json 2>/dev/null | grep -m1 -A0 intercept_scope
+expect "old CLI refuses to open the saved sandbox" nonzero 'm20261223_000001_tls_intercept_scope' \
+  env MSB_PATH="$OLD_MSB" "$OLD_MSB" start saved-scope
+expect "new CLI still opens it" 0 '' msb start saved-scope
+msb rm -f saved-scope old-runtime old-runtime-default old-flag old-yaml new-yaml >/dev/null 2>&1
 exit "$FAILED"
