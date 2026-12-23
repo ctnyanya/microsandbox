@@ -131,7 +131,7 @@ impl ScopeProbe {
         let out = self
             .sandbox
             .shell(format!(
-                r#"curl --noproxy '*' --cacert {ca} --http1.1 -m 15 -sS -o /dev/null -w '%{{http_code}}' {options} https://{host}:{port}/; echo " $?""#
+                r#"curl --noproxy '*' --cacert {ca} --http1.1 -m 15 -sS -o /dev/null -w '%{{http_code}}' --data probe {options} https://{host}:{port}/; echo " $?""#
             ))
             .await
             .expect("run curl");
