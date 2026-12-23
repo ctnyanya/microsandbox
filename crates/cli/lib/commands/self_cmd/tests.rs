@@ -289,6 +289,14 @@ async fn rollback_schema_steps_through_latest_migrations() {
     .unwrap();
     Migrator::up(db.inner(), None).await.unwrap();
 
+    // With no narrowed scopes to preserve, rollback removes the catalog compatibility marker.
+    rollback_schema(db.inner(), 1).await.unwrap();
+    assert!(
+        microsandbox_db::catalog::has_table(&db, "protected_sandbox_state")
+            .await
+            .unwrap()
+    );
+
     // An empty catalog can retire protection before the older creation migrations.
     rollback_schema(db.inner(), 1).await.unwrap();
     assert!(
