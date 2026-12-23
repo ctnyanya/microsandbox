@@ -16,7 +16,7 @@ use tokio_rustls::TlsConnector;
 use super::ca::CertAuthority;
 use super::certgen::{self, DomainCert, DomainCertError};
 use crate::secrets::handle::SecretsHandle;
-use microsandbox_types::TlsConfig;
+use microsandbox_types::{TlsConfig, TlsInterceptScope};
 
 //--------------------------------------------------------------------------------------------------
 // Types
@@ -197,6 +197,24 @@ impl TlsState {
         self.bypass_patterns
             .iter()
             .any(|pattern| pattern.matches_normalized(&sni_lower))
+    }
+
+    /// Check if a connection falls outside the configured interception scope.
+    ///
+    /// Secrets are read from the live handle, so new connections follow a
+    /// live allowed-host update. A connection that names no host cannot be
+    /// ruled out as one to a secret host, so it stays in scope.
+    pub fn outside_intercept_scope(&self, sni: Option<&str>) -> bool {
+        match (self.config.intercept_scope, sni) {
+            (TlsInterceptScope::All, _) | (TlsInterceptScope::SecretHosts, None) => false,
+            (TlsInterceptScope::SecretHosts, Some(sni)) => !self
+                .secrets
+                .load()
+                .secrets
+                .iter()
+                .flat_map(|secret| &secret.allowed_hosts)
+                .any(|host| host.matches(sni)),
+        }
     }
 
     /// Select the upstream connector for the given server name.
@@ -628,6 +646,60 @@ mod tests {
             }
         }
         panic!("fixture TLS handshake did not complete");
+    }
+
+    #[test]
+    fn intercept_scope_matches_the_hosts_secrets_allow() {
+        let secret = |hosts: serde_json::Value| -> SecretsConfig {
+            serde_json::from_value(serde_json::json!({"secrets": [
+                {"env_var": "A", "value": "a", "placeholder": "$MSB_A", "allowed_hosts": hosts},
+                {"env_var": "B", "value": "b", "placeholder": "$MSB_B",
+                    "allowed_hosts": [{"exact": "second.test"}]},
+            ]}))
+            .unwrap()
+        };
+        let scoped = |scope, secrets| {
+            let dir = tempfile::tempdir().unwrap();
+            let ca = CertAuthority::generate();
+            let (cert, key) = (dir.path().join("ca.crt"), dir.path().join("ca.key"));
+            std::fs::write(&cert, ca.cert_pem()).unwrap();
+            std::fs::write(&key, ca.key_pem()).unwrap();
+            let mut config = TlsConfig {
+                intercept_scope: scope,
+                verify_upstream: false,
+                ..Default::default()
+            };
+            config.intercept_ca.cert_path = Some(cert);
+            config.intercept_ca.key_path = Some(key);
+            TlsState::new(config, SecretsHandle::new(secrets)).unwrap()
+        };
+        let _ = rustls::crypto::ring::default_provider().install_default();
+
+        let hosts = serde_json::json!([{"exact": "api.test"}, {"wildcard": "*.wild.test"}]);
+        let all = scoped(TlsInterceptScope::All, secret(hosts.clone()));
+        let narrowed = scoped(TlsInterceptScope::SecretHosts, secret(hosts));
+        for (sni, outside) in [
+            (Some("api.test"), false),
+            (Some("API.TEST"), false),
+            (Some("second.test"), false),
+            (Some("wild.test"), false),
+            (Some("deep.api.wild.test"), false),
+            (None, false),
+            (Some("other.test"), true),
+            (Some("notwild.test"), true),
+            (Some("api.test.evil.test"), true),
+            (Some("xapi.test"), true),
+        ] {
+            assert_eq!(narrowed.outside_intercept_scope(sni), outside, "{sni:?}");
+            assert!(!all.outside_intercept_scope(sni), "{sni:?}");
+        }
+
+        // A secret that any host may receive keeps every host in scope.
+        let any = scoped(
+            TlsInterceptScope::SecretHosts,
+            secret(serde_json::json!(["any"])),
+        );
+        assert!(!any.outside_intercept_scope(Some("other.test")));
     }
 
     #[test]

@@ -48,6 +48,8 @@ pub enum NetworkPolicyClear {
     TlsInterceptedPorts,
     /// Entire ordered bypass list.
     TlsBypass,
+    /// Hosts selected for inspection.
+    TlsInterceptScope,
     /// Global upstream verification setting.
     TlsVerifyUpstream,
     /// QUIC bypass prevention.
@@ -94,6 +96,8 @@ pub enum NetworkPolicyApproval {
     ReducedTlsInterception,
     /// Bypass inspection for the selected ordered hostname list.
     TlsBypass,
+    /// Inspect only hosts that a secret allows.
+    NarrowedTlsInterceptScope,
     /// Disable global upstream certificate verification.
     DisabledUpstreamVerification,
     /// Disable scoped upstream certificate verification.
@@ -367,6 +371,14 @@ pub fn select_network_policy_defaults(
             retain(NetworkPolicyClear::TlsBypass),
             &mut observations,
         ),
+        intercept_scope: project(
+            tls.as_ref(),
+            |v| v.intercept_scope,
+            "network.tls.intercept_scope",
+            input_tls.is_some_and(|v| v.intercept_scope.is_some()),
+            retain(NetworkPolicyClear::TlsInterceptScope),
+            &mut observations,
+        ),
         verify_upstream: project(
             tls.as_ref(),
             |v| v.verify_upstream,
@@ -408,6 +420,7 @@ pub fn select_network_policy_defaults(
     if tls_patch.enabled.is_some()
         || tls_patch.intercepted_ports.is_some()
         || tls_patch.bypass.is_some()
+        || tls_patch.intercept_scope.is_some()
         || tls_patch.verify_upstream.is_some()
         || tls_patch.block_quic_on_intercept.is_some()
         || tls_patch.scoped_verify_upstream.is_some()
@@ -607,6 +620,9 @@ pub(super) fn approvals(
         }
         if tls.bypass.as_ref().is_some_and(|v| !v.is_empty()) {
             approvals.insert(NetworkPolicyApproval::TlsBypass);
+        }
+        if tls.intercept_scope.is_some_and(|scope| !scope.is_all()) {
+            approvals.insert(NetworkPolicyApproval::NarrowedTlsInterceptScope);
         }
         if tls.verify_upstream == Some(false) {
             approvals.insert(NetworkPolicyApproval::DisabledUpstreamVerification);

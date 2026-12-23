@@ -6,7 +6,7 @@ use serde_json::json;
 use crate::{
     DnsConfig, InterceptCaConfig, OutboundProxy, PortProtocol, PublishedPortSpec,
     ScopedUpstreamCaCert, ScopedVerifyUpstream, SecretSource, SnapshotManifestResult,
-    Socks5Credentials, TlsConfig,
+    Socks5Credentials, TlsConfig, TlsInterceptScope,
 };
 
 use super::*;
@@ -224,6 +224,18 @@ fn tls_capture_preserves_order_and_relaxations_without_keys_paths_or_cache() {
     assert_eq!(serde_json::to_value(&source).unwrap(), before);
     // The helper succeeds with nonexistent source paths: it neither loads
     // credential material nor treats the paths as portable fallback inputs.
+}
+
+#[test]
+fn tls_capture_records_only_a_narrowed_intercept_scope() {
+    // Absence keeps captures readable by versions that reject unknown fields.
+    let mut source = tls_source();
+    let value = portable(&SavedTlsConfig::from_source(&source, tls_bindings()).unwrap());
+    assert!(value.get("intercept_scope").is_none());
+
+    source.intercept_scope = TlsInterceptScope::SecretHosts;
+    let saved = SavedTlsConfig::from_source(&source, tls_bindings()).unwrap();
+    assert_eq!(portable(&saved)["intercept_scope"], "secret-hosts");
 }
 
 #[test]

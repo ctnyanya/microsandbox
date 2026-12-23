@@ -322,6 +322,45 @@ msb create python --name worker \
 ```
 </CodeGroup>
 
+## Interception scope
+
+By default, interception applies to every host on the intercepted ports. Adding a secret also enables it, so software with its own trust store can then fail on hosts that have nothing to do with the secret. Containers started by a Docker daemon in the sandbox and Chromium are common examples.
+
+Set the scope to `secret-hosts` to inspect only the hosts that a secret allows. Other hosts keep their own certificate:
+
+<CodeGroup>
+```rust Rust
+use microsandbox::{Sandbox, TlsInterceptScope};
+
+let token = std::env::var("GITHUB_TOKEN")?;
+let sb = Sandbox::builder("worker")
+    .image("docker:dind")
+    .secret(|s| s.env("GITHUB_TOKEN").value(token).allow("api.github.com"))
+    .network(|n| n.tls(|t| t.intercept_scope(TlsInterceptScope::SecretHosts)))
+    .create()
+    .await?;
+```
+
+```yaml YAML
+network:
+  tls:
+    intercept_scope: secret-hosts # all | secret-hosts
+```
+
+```bash CLI
+msb create docker:dind --name worker \
+  --secret 'GITHUB_TOKEN@api.github.com' \
+  --tls-intercept-scope secret-hosts
+```
+</CodeGroup>
+
+- **Network rules still apply.** A connection that is passed through must still match the policy by SNI and by the DNS answers for its address.
+- **Strict hostname policy takes precedence.** When only a hostname rule allows a connection, strict mode must verify the request authority, so that connection is still inspected. Set `--net-strict=false` to pass such hosts through as well. The policy then cannot see the `Host` header inside the connection.
+- **Connections without SNI are still inspected**, because they could be going to a secret host.
+- **Placeholders are not checked on hosts that are passed through.** Such a host can receive a placeholder, but never the secret value. Violation actions such as `block-and-terminate` do not see that traffic.
+
+Clients still need to trust the interception CA to reach a host that a secret allows.
+
 ## Upstream CA trust
 
 The proxy verifies upstream certificates against host trust by default. On Windows, native chain validation follows Windows trust policy and can retrieve approved roots and issuers when that policy allows it. Other platforms load the host's native root certificates. Certificate and hostname checks remain enabled unless you explicitly override verification.

@@ -316,6 +316,7 @@ network:
     enabled: true
     intercepted_ports: [443, 8442]
     bypass: ["*.internal.example"]
+    intercept_scope: all      # all | secret-hosts
     verify_upstream: true
     block_quic: true
   strict: true
@@ -326,7 +327,7 @@ network:
 
 A non-empty `allow` list implies deny-by-default egress. `strict` defaults to `true` and requires microsandbox to inspect the request authority when the policy allows a request by hostname. Plain HTTP exposes it in the `Host` header. Strict mode denies HTTPS in this case if TLS interception is disabled on the destination port or bypassed for the hostname. Set `strict: false` to opt out.
 
-When TLS interception is enabled, `network.tls.intercepted_ports` defaults to `[443]`. A custom list replaces the default. Include `443` if you also need to intercept standard HTTPS. On the CLI, pass `--tls-intercept-port` once per port.
+When TLS interception is enabled, `network.tls.intercepted_ports` defaults to `[443]`. A custom list replaces the default. Include `443` if you also need to intercept standard HTTPS. On the CLI, pass `--tls-intercept-port` once per port. Set `intercept_scope: secret-hosts` to inspect only the hosts that a secret allows. See [Interception scope](/networking/tls#interception-scope).
 
 Top-level `ports` is shorthand for `network.ports`. When both are present, microsandbox combines the lists and rejects duplicate host ports.
 

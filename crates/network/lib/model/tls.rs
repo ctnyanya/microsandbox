@@ -13,4 +13,5 @@ pub use crate::engine::tls::state;
 
 pub use microsandbox_types::{
     CertCacheConfig, InterceptCaConfig, ScopedUpstreamCaCert, ScopedVerifyUpstream, TlsConfig,
+    TlsInterceptScope,
 };
