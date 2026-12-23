@@ -10,7 +10,7 @@ use std::time::Duration;
 use ipnetwork::{Ipv4Network, Ipv6Network};
 use microsandbox_types::{
     HttpDenyResponseFormat, NetworkRateLimitDirection, NetworkRateLimiterConfig, RateLimiterConfig,
-    ScopedUpstreamCaCert, ScopedVerifyUpstream, TlsConfig, TokenBucketConfig,
+    ScopedUpstreamCaCert, ScopedVerifyUpstream, TlsConfig, TlsInterceptScope, TokenBucketConfig,
 };
 use microsandbox_utils::size::Bytes;
 use zeroize::Zeroizing;
@@ -689,6 +689,16 @@ impl TlsBuilder {
     /// Add a domain to the bypass list (no MITM). Supports `*.suffix` wildcards.
     pub fn bypass(mut self, pattern: impl Into<String>) -> Self {
         self.config.bypass.push(pattern.into());
+        self
+    }
+
+    /// Choose which hosts on the intercepted ports are inspected.
+    ///
+    /// [`TlsInterceptScope::SecretHosts`] inspects only hosts that a secret
+    /// allows and passes other hosts through by SNI. Strict hostname policy
+    /// still takes precedence: a connection it must verify stays inspected.
+    pub fn intercept_scope(mut self, scope: TlsInterceptScope) -> Self {
+        self.config.intercept_scope = scope;
         self
     }
 

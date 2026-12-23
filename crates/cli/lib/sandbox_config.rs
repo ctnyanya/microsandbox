@@ -494,6 +494,7 @@ struct TlsInput {
     enabled: Option<bool>,
     intercepted_ports: Option<Vec<u16>>,
     bypass: Option<Vec<String>>,
+    intercept_scope: Option<microsandbox_types::TlsInterceptScope>,
     verify_upstream: Option<bool>,
     block_quic: Option<bool>,
 }
@@ -2147,6 +2148,9 @@ fn materialize_network_patch(
         }
         if let Some(bypass) = tls.bypass {
             value = value.bypass(bypass);
+        }
+        if let Some(scope) = tls.intercept_scope {
+            value = value.intercept_scope(scope);
         }
         if let Some(verify) = tls.verify_upstream {
             value = value.verify_upstream(verify);
@@ -4549,13 +4553,17 @@ network:
             src(
                 SandboxConfigKind::Network,
                 "net-policy.yaml",
-                "policy: public\nallow: [\"dns\", \"internal.example.com\"]\nstrict: true\ntls:\n  enabled: true\n  intercepted_ports: [443, 8442]\n  verify_upstream: true\n  block_quic: true\n",
+                "policy: public\nallow: [\"dns\", \"internal.example.com\"]\nstrict: true\ntls:\n  enabled: true\n  intercepted_ports: [443, 8442]\n  intercept_scope: secret-hosts\n  verify_upstream: true\n  block_quic: true\n",
             ),
             Some("alpine"),
         )
         .await;
         assert!(tls.enabled && tls.verify_upstream && tls.block_quic_on_intercept);
         assert_eq!(tls.intercepted_ports, vec![443, 8442]);
+        assert_eq!(
+            tls.intercept_scope,
+            microsandbox_types::TlsInterceptScope::SecretHosts
+        );
 
         let default_tls = lower(
             src(

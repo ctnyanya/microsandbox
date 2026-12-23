@@ -154,6 +154,15 @@ impl LaunchContract {
             .await?;
         }
 
+        if self.machine && !network.tls.intercept_scope.is_all() {
+            require_capability(
+                msb_path,
+                |capabilities| capabilities.tls_intercept_scope,
+                "TLS interception scope",
+            )
+            .await?;
+        }
+
         Ok(())
     }
 
@@ -201,6 +210,9 @@ impl LaunchContract {
         }
         if network.tcp_nagle == Some(true) {
             return unsupported("network.tcp_nagle");
+        }
+        if !network.tls.intercept_scope.is_all() {
+            return unsupported("TLS interception scope");
         }
         if let Some(limit) = network.max_tcp_connections {
             let Some(cap) = limit.cap() else {
@@ -1683,6 +1695,71 @@ mod tests {
             .require_network_capabilities(&without_auth, &plain)
             .await
             .unwrap();
+    }
+
+    #[cfg(all(unix, feature = "net"))]
+    #[tokio::test]
+    async fn tls_intercept_scope_requires_an_explicit_runtime_capability() {
+        use microsandbox_network::config::NetworkConfig;
+        let dir = tempfile::tempdir().unwrap();
+        let machine = LaunchContract {
+            patch: 18,
+            machine: true,
+            header_fields: true,
+        };
+        let scoped: NetworkConfig = serde_json::from_value(json!({
+            "tls": {"enabled": true, "intercept_scope": "secret-hosts"}
+        }))
+        .unwrap();
+        let default: NetworkConfig =
+            serde_json::from_value(json!({"tls": {"enabled": true}})).unwrap();
+
+        // An older runtime ignores the field and intercepts every host, so the
+        // launch must be refused instead of losing the setting.
+        for response in [
+            r#"printf '%s' '{"protocols":[2,1]}'"#,
+            r#"printf '%s' '{"protocols":[2,1],"tls_intercept_scope":false}'"#,
+        ] {
+            let old = script(dir.path(), "unsupported-tls-scope", response);
+            let error = machine
+                .require_network_capabilities(&old, &scoped)
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("TLS interception scope"), "{error}");
+            assert!(error.contains("upgrade msb"), "{error}");
+        }
+
+        let supported = script(
+            dir.path(),
+            "supported-tls-scope",
+            r#"printf '%s' '{"protocols":[2,1],"tls_intercept_scope":true}'"#,
+        );
+        machine
+            .require_network_capabilities(&supported, &scoped)
+            .await
+            .unwrap();
+
+        // The default scope never probes, so it keeps working with every runtime.
+        machine
+            .require_network_capabilities(&dir.path().join("absent"), &default)
+            .await
+            .unwrap();
+
+        for patch in 0..=18 {
+            let legacy = LaunchContract {
+                patch,
+                machine: false,
+                header_fields: false,
+            };
+            let profile = microsandbox_types::DeploymentProfile::default();
+            let error = legacy
+                .validate_network(&scoped, profile)
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("TLS interception scope"), "{error}");
+            legacy.validate_network(&default, profile).unwrap();
+        }
     }
 
     #[cfg(all(unix, feature = "net"))]

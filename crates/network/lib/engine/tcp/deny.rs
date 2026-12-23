@@ -89,17 +89,20 @@ async fn respond(
     };
 
     // Intercepted port: the ClientHello names the host; answer in-tunnel
-    // unless the name is bypassed (we cannot terminate TLS for it).
+    // unless the name is not intercepted (we cannot terminate TLS for it).
     let (sni_name, initial_buf) = tokio::time::timeout(
         std::time::Duration::from_secs(10),
         read_client_hello(&mut from_smoltcp, Vec::new()),
     )
     .await
     .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "ClientHello timed out"))??;
+    let has_sni = sni_name.is_some();
     let sni_name = sni_name.unwrap_or_else(|| guest_dst.ip().to_string());
     let sni_name = sni_name.trim_end_matches('.').to_ascii_lowercase();
     tracing::debug!(sni = %sni_name, dst = %guest_dst, "TLS egress denied by default policy");
-    if tls.should_bypass(&sni_name) {
+    if tls.should_bypass(&sni_name)
+        || tls.outside_intercept_scope(has_sni.then_some(sni_name.as_str()))
+    {
         return Ok(());
     }
     serve_tls_deny(

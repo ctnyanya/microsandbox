@@ -24,6 +24,8 @@ use microsandbox_network::{OutboundProxyBuilder, OutboundProxyConfig};
 #[cfg(feature = "net")]
 use microsandbox_types::NetworkRateLimitDirection;
 use microsandbox_types::SecretSubstitution;
+#[cfg(feature = "net")]
+use microsandbox_types::TlsInterceptScope;
 
 use crate::ui;
 
@@ -716,6 +718,13 @@ pub struct SandboxOpts {
     #[arg(long)]
     pub tls_bypass: Vec<String>,
 
+    /// Which hosts to inspect: every host, or only hosts that a secret allows.
+    /// With `secret-hosts`, other hosts keep their own certificate. Strict
+    /// network authority still inspects hosts allowed by a hostname rule.
+    #[cfg(feature = "net")]
+    #[arg(long, value_name = "SCOPE", value_parser = ["all", "secret-hosts"])]
+    pub tls_intercept_scope: Option<String>,
+
     /// Allow QUIC/HTTP3 traffic (blocked by default when TLS interception is on).
     #[cfg(feature = "net")]
     #[arg(long)]
@@ -1046,6 +1055,7 @@ impl SandboxOpts {
             || self.tls_intercept
             || !self.tls_intercept_port.is_empty()
             || !self.tls_bypass.is_empty()
+            || self.tls_intercept_scope.is_some()
             || self.no_block_quic
             || self.tls_intercept_ca_cert.is_some()
             || self.tls_intercept_ca_key.is_some()
@@ -1313,6 +1323,7 @@ impl SandboxOpts {
             || self.tls_intercept
             || !self.tls_intercept_port.is_empty()
             || !self.tls_bypass.is_empty()
+            || self.tls_intercept_scope.is_some()
             || self.no_block_quic
             || self.tls_intercept_ca_cert.is_some()
             || self.tls_intercept_ca_key.is_some()
@@ -2860,6 +2871,11 @@ fn apply_network_opts(
         let tls_intercept = opts.tls_intercept;
         let tls_ports = opts.tls_intercept_port.clone();
         let tls_bypass = opts.tls_bypass.clone();
+        let tls_intercept_scope = opts
+            .tls_intercept_scope
+            .as_deref()
+            .map(parse_tls_intercept_scope)
+            .transpose()?;
         let no_block_quic = opts.no_block_quic;
         let intercept_ca_cert = opts.tls_intercept_ca_cert.clone();
         let intercept_ca_key = opts.tls_intercept_ca_key.clone();
@@ -2935,6 +2951,7 @@ fn apply_network_opts(
             let has_tls = tls_intercept
                 || !tls_ports.is_empty()
                 || !tls_bypass.is_empty()
+                || tls_intercept_scope.is_some()
                 || no_block_quic
                 || intercept_ca_cert.is_some()
                 || intercept_ca_key.is_some()
@@ -2957,6 +2974,9 @@ fn apply_network_opts(
                     }
                     for domain in &tls_bypass {
                         t = t.bypass(domain);
+                    }
+                    if let Some(scope) = tls_intercept_scope {
+                        t = t.intercept_scope(scope);
                     }
                     if no_block_quic {
                         t = t.block_quic(false);
@@ -3522,6 +3542,18 @@ pub(crate) fn parse_scoped_upstream_ca_cert(spec: &str) -> anyhow::Result<(Strin
     Ok((pattern.to_string(), PathBuf::from(path)))
 }
 
+/// Parse a TLS interception scope.
+#[cfg(feature = "net")]
+fn parse_tls_intercept_scope(scope: &str) -> anyhow::Result<TlsInterceptScope> {
+    match scope {
+        "all" => Ok(TlsInterceptScope::All),
+        "secret-hosts" => Ok(TlsInterceptScope::SecretHosts),
+        other => {
+            anyhow::bail!("invalid TLS interception scope: {other} (expected: all, secret-hosts)")
+        }
+    }
+}
+
 /// Parse a violation action string.
 #[cfg(feature = "net")]
 pub(crate) fn parse_violation_action(
@@ -3980,6 +4012,36 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[cfg(feature = "net")]
+    #[tokio::test]
+    async fn tls_intercept_scope_enables_interception_and_rejects_unknown_scopes() {
+        for (scope, expected) in [
+            ("all", TlsInterceptScope::All),
+            ("secret-hosts", TlsInterceptScope::SecretHosts),
+        ] {
+            let matches = SandboxOpts::augment_args(Command::new("test"))
+                .try_get_matches_from(["test", "--tls-intercept-scope", scope])
+                .unwrap();
+            let opts = SandboxOpts::from_arg_matches(&matches).unwrap();
+            let tls = apply_sandbox_opts(SandboxBuilder::new("test").image("alpine"), &opts)
+                .unwrap()
+                .build()
+                .await
+                .unwrap()
+                .spec
+                .network
+                .tls
+                .unwrap();
+            assert!(tls.enabled);
+            assert_eq!(tls.intercept_scope, expected);
+        }
+
+        let err = SandboxOpts::augment_args(Command::new("test"))
+            .try_get_matches_from(["test", "--tls-intercept-scope", "none"])
+            .unwrap_err();
+        assert_eq!(err.kind(), clap::error::ErrorKind::InvalidValue);
     }
 
     #[cfg(feature = "net")]

@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use microsandbox::{NetworkPolicy, Sandbox};
 use microsandbox_network::config::InterfaceOverrides;
+use microsandbox_network::tls::TlsInterceptScope;
 use rcgen::CertificateParams;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use test_utils::msb_test;
@@ -48,6 +49,16 @@ struct HostDns {
     task: Option<JoinHandle<io::Result<()>>>,
 }
 
+/// One sandbox and one upstream server that answers for several hostnames. The
+/// guest holds both the interception CA and the server's own certificate, so the
+/// one it can verify a connection with shows whether the connection was inspected.
+struct ScopeProbe {
+    name: &'static str,
+    sandbox: Sandbox,
+    server: HostHttps,
+    dns: HostDns,
+}
+
 struct ReceivedRequest {
     peer: SocketAddr,
     headers: Vec<u8>,
@@ -57,6 +68,150 @@ struct ReceivedRequest {
 //--------------------------------------------------------------------------------------------------
 // Methods
 //--------------------------------------------------------------------------------------------------
+
+impl ScopeProbe {
+    const INTERCEPT_CA: &'static str = "/.msb/tls/ca.pem";
+    const SERVER_CERTIFICATE: &'static str = "/tmp/upstream.pem";
+
+    async fn start(
+        name: &'static str,
+        scope: TlsInterceptScope,
+        policy: NetworkPolicy,
+        strict: bool,
+    ) -> Self {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let dns = HostDns::start().await;
+        let (config, certificate) =
+            test_server_config_for(&["other.example", "secret.example", "denied.example"]);
+        let server = HostHttps::start_with_config(async move { config })
+            .await
+            .expect("https fixture");
+        let port = server.port();
+        let sandbox = Sandbox::builder(name)
+            .image(CURL_IMAGE)
+            .cpus(1)
+            .memory(256)
+            .user("0")
+            .replace()
+            .secret(|s| {
+                s.env("API_KEY")
+                    .value("real-secret")
+                    .allow("secret.example")
+            })
+            .network(|n| {
+                n.dns(|d| d.nameservers([dns.address]).rebind_protection(false))
+                    .policy(policy)
+                    .strict(strict)
+                    .interface(probe_interface(false))
+                    .tls(|t| {
+                        t.intercepted_ports(vec![port])
+                            .verify_upstream(false)
+                            .intercept_scope(scope)
+                    })
+            })
+            .create()
+            .await
+            .expect("create scope sandbox");
+        sandbox
+            .fs()
+            .write(Self::SERVER_CERTIFICATE, certificate.pem())
+            .await
+            .expect("copy server certificate");
+        Self {
+            name,
+            sandbox,
+            server,
+            dns,
+        }
+    }
+
+    /// Request `host`, trusting only `ca`. Returns the curl exit and HTTP status.
+    async fn curl(&mut self, host: &str, ca: &str, options: &str) -> (i32, String) {
+        let port = self.server.port();
+        let out = self
+            .sandbox
+            .shell(format!(
+                r#"curl --noproxy '*' --cacert {ca} --http1.1 -m 15 -sS -o /dev/null -w '%{{http_code}}' --data probe {options} https://{host}:{port}/; echo " $?""#
+            ))
+            .await
+            .expect("run curl");
+        self.dns.assert_running().await;
+        let stdout = out.stdout().unwrap_or_default();
+        eprintln!(
+            "{}: {host} trusting {ca}: {} {}",
+            self.name,
+            stdout.trim(),
+            out.stderr().unwrap_or_default().trim()
+        );
+        let (http, exit) = stdout.trim().split_once(' ').expect("curl result");
+        (exit.parse().expect("curl exit code"), http.to_string())
+    }
+
+    /// Headers of the next request the upstream server received. A connection
+    /// that ends before a request is not one.
+    async fn upstream_headers(&mut self) -> String {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Ok(request) = self.server.received_request().await {
+                    return String::from_utf8(request.headers).expect("UTF-8 headers");
+                }
+            }
+        })
+        .await
+        .expect("upstream request")
+    }
+
+    /// The guest is shown the interception certificate, not the server's own.
+    async fn assert_inspected(&mut self, host: &str) {
+        let (exit, _) = self.curl(host, Self::SERVER_CERTIFICATE, "").await;
+        assert_eq!(exit, 60, "{host}: certificate error with the server's own");
+        let (exit, http) = self.curl(host, Self::INTERCEPT_CA, "").await;
+        assert_eq!((exit, http.as_str()), (0, "200"), "{host}");
+        self.upstream_headers().await;
+    }
+
+    /// The guest is shown the server's own certificate, and that server receives
+    /// the placeholder rather than the secret.
+    async fn assert_passed_through(&mut self, host: &str) {
+        let header = r#"-H "Authorization: Bearer $API_KEY""#;
+        let (exit, http) = self.curl(host, Self::SERVER_CERTIFICATE, header).await;
+        assert_eq!((exit, http.as_str()), (0, "200"), "{host}");
+        let headers = self.upstream_headers().await;
+        eprintln!("{}: {host} received: {headers:?}", self.name);
+        assert!(headers.contains("Bearer $MSB_API_KEY"), "{headers}");
+        assert!(!headers.contains("real-secret"), "{headers}");
+        let (exit, _) = self.curl(host, Self::INTERCEPT_CA, "").await;
+        assert_eq!(exit, 60, "{host}: certificate error with interception CA");
+    }
+
+    async fn assert_secret_delivered(&mut self, host: &str) {
+        let header = r#"-H "Authorization: Bearer $API_KEY""#;
+        let (exit, http) = self.curl(host, Self::INTERCEPT_CA, header).await;
+        assert_eq!((exit, http.as_str()), (0, "200"), "{host}");
+        let headers = self.upstream_headers().await;
+        eprintln!("{}: {host} received: {headers:?}", self.name);
+        assert!(headers.contains("Bearer real-secret"), "{headers}");
+    }
+
+    /// A host the policy denies stays out of reach, also when the guest skips
+    /// DNS and connects to an address that an allowed host resolved to.
+    async fn assert_denied(&mut self, host: &str) {
+        let port = self.server.port();
+        let resolve = format!("--resolve {host}:{port}:172.30.255.1");
+        for options in ["", &resolve] {
+            for ca in [Self::SERVER_CERTIFICATE, Self::INTERCEPT_CA] {
+                let (exit, http) = self.curl(host, ca, options).await;
+                assert_ne!((exit, http.as_str()), (0, "200"), "{host} {options}");
+            }
+        }
+    }
+
+    /// Stop the sandbox. No request may remain that a check did not account for.
+    async fn finish(mut self) {
+        teardown(self.sandbox, self.name).await;
+        self.server.assert_no_valid_request(self.name).await;
+    }
+}
 
 impl HostDns {
     async fn start() -> Self {
@@ -508,9 +663,14 @@ fn test_server_config() -> Arc<rustls::ServerConfig> {
 }
 
 fn test_server_config_and_certificate() -> (Arc<rustls::ServerConfig>, Vec<u8>) {
+    let (config, certificate) = test_server_config_for(&["host.microsandbox.internal"]);
+    (config, certificate.der().to_vec())
+}
+
+fn test_server_config_for(hosts: &[&str]) -> (Arc<rustls::ServerConfig>, rcgen::Certificate) {
     let key_pair = rcgen::KeyPair::generate().expect("generate test key");
-    let params = CertificateParams::new(vec!["host.microsandbox.internal".to_string()])
-        .expect("test certificate params");
+    let hosts: Vec<String> = hosts.iter().map(|host| host.to_string()).collect();
+    let params = CertificateParams::new(hosts).expect("test certificate params");
     let cert = params.self_signed(&key_pair).expect("self-sign test cert");
     let chain = vec![CertificateDer::from(cert.der().to_vec())];
     let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key_pair.serialize_der()));
@@ -521,7 +681,7 @@ fn test_server_config_and_certificate() -> (Arc<rustls::ServerConfig>, Vec<u8>) 
             .with_single_cert(chain, key)
             .expect("test server config"),
     );
-    (config, cert.der().to_vec())
+    (config, cert)
 }
 
 //--------------------------------------------------------------------------------------------------
@@ -1285,6 +1445,79 @@ async fn run_tls_versions_fragmentation_and_policy_matrix(ipv6: bool, mode: &str
             .assert_no_valid_request(&format!("{family}/{mode}"))
             .await;
     }
+}
+
+/// The default scope shows the interception certificate for every host.
+#[msb_test]
+async fn tls_intercept_scope_default_inspects_every_host() {
+    let mut probe = ScopeProbe::start(
+        "tls-scope-default",
+        TlsInterceptScope::All,
+        NetworkPolicy::allow_all(),
+        true,
+    )
+    .await;
+    probe.assert_inspected("other.example").await;
+    probe.assert_secret_delivered("secret.example").await;
+    probe.finish().await;
+}
+
+/// The narrowed scope leaves hosts without a secret alone. They keep their own
+/// certificate, and can receive only the placeholder.
+#[msb_test]
+async fn tls_intercept_scope_inspects_only_secret_hosts() {
+    let mut probe = ScopeProbe::start(
+        "tls-scope-secret-hosts",
+        TlsInterceptScope::SecretHosts,
+        NetworkPolicy::allow_all(),
+        true,
+    )
+    .await;
+    probe.assert_passed_through("other.example").await;
+    probe.assert_inspected("secret.example").await;
+    probe.assert_secret_delivered("secret.example").await;
+    probe.finish().await;
+}
+
+/// Strict hostname policy must verify a host that a hostname rule allowed, so
+/// the narrowed scope does not pass it through.
+#[msb_test]
+async fn tls_intercept_scope_keeps_strict_hostname_policy() {
+    let mut probe = ScopeProbe::start(
+        "tls-scope-strict",
+        TlsInterceptScope::SecretHosts,
+        scope_allow_list(),
+        true,
+    )
+    .await;
+    probe.assert_inspected("other.example").await;
+    probe.assert_secret_delivered("secret.example").await;
+    probe.assert_denied("denied.example").await;
+    probe.finish().await;
+}
+
+/// Hostname rules still decide which hosts a passed-through connection reaches.
+#[msb_test]
+async fn tls_intercept_scope_keeps_hostname_allow_list() {
+    let mut probe = ScopeProbe::start(
+        "tls-scope-allow-list",
+        TlsInterceptScope::SecretHosts,
+        scope_allow_list(),
+        false,
+    )
+    .await;
+    probe.assert_passed_through("other.example").await;
+    probe.assert_secret_delivered("secret.example").await;
+    probe.assert_denied("denied.example").await;
+    probe.finish().await;
+}
+
+fn scope_allow_list() -> NetworkPolicy {
+    NetworkPolicy::none()
+        .allow_domain("other.example")
+        .unwrap()
+        .allow_domain("secret.example")
+        .unwrap()
 }
 
 /// Raw guests must retain legacy bypass while malformed modern hellos never

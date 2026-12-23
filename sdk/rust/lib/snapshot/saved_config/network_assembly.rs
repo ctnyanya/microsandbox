@@ -117,6 +117,12 @@ pub fn prepare_network_policy_configuration(
                 defaults.tls.get_or_insert_with(TlsConfigPatch::new).bypass =
                     Some(builtin_tls.bypass.clone());
             }
+            NetworkPolicyClear::TlsInterceptScope => {
+                defaults
+                    .tls
+                    .get_or_insert_with(TlsConfigPatch::new)
+                    .intercept_scope = Some(builtin_tls.intercept_scope);
+            }
             NetworkPolicyClear::TlsVerifyUpstream => {
                 defaults
                     .tls
@@ -169,6 +175,7 @@ fn policy_patch(input: &NetworkSpecPatch) -> NetworkSpecPatch {
             enabled: tls.enabled,
             intercepted_ports: tls.intercepted_ports.clone(),
             bypass: tls.bypass.clone(),
+            intercept_scope: tls.intercept_scope,
             verify_upstream: tls.verify_upstream,
             block_quic_on_intercept: tls.block_quic_on_intercept,
             scoped_verify_upstream: tls.scoped_verify_upstream.clone(),
@@ -205,6 +212,7 @@ fn copy_policy(source: &NetworkSpec, target: &mut NetworkSpec) {
         destination.enabled = tls.enabled;
         destination.intercepted_ports = tls.intercepted_ports.clone();
         destination.bypass = tls.bypass.clone();
+        destination.intercept_scope = tls.intercept_scope;
         destination.verify_upstream = tls.verify_upstream;
         destination.block_quic_on_intercept = tls.block_quic_on_intercept;
         destination.scoped_verify_upstream = tls.scoped_verify_upstream.clone();
@@ -222,6 +230,7 @@ fn field(path: &str) -> MicrosandboxResult<NetworkPolicyClear> {
         "network.tls.enabled" => TlsEnabled,
         "network.tls.intercepted_ports" => TlsInterceptedPorts,
         "network.tls.bypass" => TlsBypass,
+        "network.tls.intercept_scope" => TlsInterceptScope,
         "network.tls.verify_upstream" => TlsVerifyUpstream,
         "network.tls.block_quic_on_intercept" => TlsBlockQuic,
         "network.tls.scoped_verify_upstream" => TlsScopedVerification,
@@ -278,6 +287,12 @@ fn reset(field: NetworkPolicyClear, policy: &mut NetworkSpec) {
             .get_or_insert_with(TlsConfig::default)
             .bypass
             .clear(),
+        TlsInterceptScope => {
+            policy
+                .tls
+                .get_or_insert_with(TlsConfig::default)
+                .intercept_scope = TlsConfig::default().intercept_scope
+        }
         TlsVerifyUpstream => {
             policy
                 .tls

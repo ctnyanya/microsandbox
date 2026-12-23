@@ -176,6 +176,8 @@ impl TlsProxy {
         let sni_name = sni_name.unwrap_or_else(|| guest_dst.ip().to_string());
         let sni_name = sni_name.trim_end_matches('.').to_ascii_lowercase();
         let event_hostname = has_sni.then_some(sni_name.as_str());
+        let should_bypass = tls_state.should_bypass(&sni_name);
+        let outside_scope = tls_state.outside_intercept_scope(event_hostname);
 
         if let Some(expected) = expected_sni.as_deref()
             && !sni_name.eq_ignore_ascii_case(expected.trim_end_matches('.'))
@@ -219,9 +221,10 @@ impl TlsProxy {
                 event_hostname,
                 Some("domain_policy"),
             );
-            // Bypassed names cannot be answered in-tunnel (the guest expects
-            // the real server's certificate); they still get a plain close.
-            if !tls_state.should_bypass(&sni_name) {
+            // Names that are not intercepted cannot be answered in-tunnel (the
+            // guest expects the real server's certificate); they still get a
+            // plain close.
+            if !should_bypass && !outside_scope {
                 let denied = serve_tls_deny(
                     &sni_name,
                     initial_buf,
@@ -240,7 +243,6 @@ impl TlsProxy {
             return Ok(());
         }
 
-        let should_bypass = tls_state.should_bypass(&sni_name);
         let strict_hostname_only = strict && allowed_by_hostname;
         if should_bypass && strict_hostname_only {
             tracing::debug!(
@@ -261,7 +263,9 @@ impl TlsProxy {
 
         POLICY_EVENTS.connection(guest_dst, Protocol::Tcp, event_hostname, None);
 
-        if should_bypass {
+        // The interception scope never waives strict hostname policy: a flow that
+        // policy must verify stays intercepted, whether or not a secret uses the host.
+        if should_bypass || (outside_scope && !strict_hostname_only) {
             tracing::debug!(sni = %sni_name, dst = %connect_dst, guest_dst = %guest_dst, "TLS bypass");
             bypass_relay(
                 connect_target,
@@ -809,7 +813,7 @@ mod tests {
     use super::*;
     use crate::secrets::config::{HostPattern, SecretEntry, SecretSubstitution};
     use crate::secrets::{config::SecretsConfig, handle::SecretsHandle};
-    use microsandbox_types::TlsConfig;
+    use microsandbox_types::{TlsConfig, TlsInterceptScope};
 
     fn isolated_tls_state(mut config: TlsConfig, secrets: SecretsHandle) -> TlsState {
         static NEXT_CA: AtomicUsize = AtomicUsize::new(0);
@@ -1437,6 +1441,218 @@ mod tests {
             !client.is_handshaking(),
             "guest TLS handshake did not finish"
         );
+    }
+
+    fn scoped_tls_state(scope: TlsInterceptScope, secrets: SecretsConfig) -> Arc<TlsState> {
+        Arc::new(isolated_tls_state(
+            TlsConfig {
+                intercept_scope: scope,
+                verify_upstream: false,
+                ..Default::default()
+            },
+            SecretsHandle::new(secrets),
+        ))
+    }
+
+    /// What one guest connection saw, and what reached the upstream server.
+    #[derive(Debug, PartialEq)]
+    struct ScopeProbe {
+        /// Whether the guest was shown the interception certificate rather than
+        /// the server's own. `None` when the connection closed without one.
+        intercepted: Option<bool>,
+        /// Request received by the upstream server, if it was contacted.
+        upstream: Option<String>,
+    }
+
+    /// Send one request that carries the secret placeholder. The client accepts
+    /// any certificate, so the probe reports which one it was shown.
+    async fn probe_intercept_scope(
+        server_name: &str,
+        state: &Arc<TlsState>,
+        policy: NetworkPolicy,
+        strict: bool,
+    ) -> ScopeProbe {
+        let (upstream, request_rx, server) = spawn_upstream_request_sink().await;
+        let shared = Arc::new(SharedState::new(8));
+        shared.cache_resolved_hostname(
+            server_name,
+            crate::netstack::shared::ResolvedHostnameFamily::Ipv4,
+            [upstream.ip()],
+            Duration::from_secs(60),
+        );
+        let mut client = rustls::ClientConnection::new(
+            Arc::clone(state.connector.config()),
+            ServerName::try_from(server_name.to_owned()).unwrap(),
+        )
+        .unwrap();
+        let (from_tx, from_rx) = mpsc::channel(32);
+        let (to_tx, mut to_rx) = mpsc::channel(32);
+        let relay = tokio::spawn(
+            TlsProxy::new(
+                None,
+                upstream,
+                UpstreamTcpTarget::direct(upstream),
+                from_rx,
+                to_tx,
+                shared,
+                Arc::clone(state),
+                Arc::new(policy),
+                strict,
+                Arc::new(ProxyConnectState::new()),
+                None,
+                tokio::sync::watch::channel(None).1,
+            )
+            .try_run(),
+        );
+
+        send_client_tls_output(&mut client, &from_tx).await;
+        while client.is_handshaking() {
+            let received = tokio::time::timeout(Duration::from_secs(2), to_rx.recv())
+                .await
+                .expect("guest handshake timed out");
+            let Some(encrypted) = received else { break };
+            client.read_tls(&mut encrypted.as_ref()).unwrap();
+            client.process_new_packets().unwrap();
+            send_client_tls_output(&mut client, &from_tx).await;
+        }
+        let intercepted = (!client.is_handshaking()).then(|| {
+            let minted = state.get_or_generate_cert(server_name).unwrap();
+            client.peer_certificates().unwrap()[0] == minted.chain[0]
+        });
+        if intercepted.is_some() {
+            let request = format!(
+                "GET / HTTP/1.1\r\nHost: {server_name}\r\nAuthorization: Bearer $MSB_KEY\r\n\r\n"
+            );
+            client.writer().write_all(request.as_bytes()).unwrap();
+            send_client_tls_output(&mut client, &from_tx).await;
+        }
+        let request = request_rx.await.ok().filter(|bytes| !bytes.is_empty());
+        drop(from_tx);
+        drop(to_rx);
+        let _ = tokio::time::timeout(Duration::from_secs(5), relay)
+            .await
+            .expect("relay did not finish");
+        let _ = server.await.unwrap();
+        ScopeProbe {
+            intercepted,
+            upstream: request.map(|bytes| String::from_utf8(bytes).unwrap()),
+        }
+    }
+
+    #[tokio::test]
+    async fn intercept_scope_passes_through_only_hosts_no_secret_allows() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+
+        // The default inspects every host, so a placeholder sent to a host the
+        // secret does not allow is blocked before it leaves the sandbox.
+        let state = scoped_tls_state(TlsInterceptScope::All, host_bound_secret_config());
+        let probe =
+            probe_intercept_scope("other.test", &state, NetworkPolicy::allow_all(), false).await;
+        assert_eq!(
+            probe,
+            ScopeProbe {
+                intercepted: Some(true),
+                upstream: None
+            }
+        );
+
+        // The narrowed scope shows the server's own certificate instead. That
+        // server can receive the placeholder, but never the secret value.
+        let state = scoped_tls_state(TlsInterceptScope::SecretHosts, host_bound_secret_config());
+        let probe =
+            probe_intercept_scope("other.test", &state, NetworkPolicy::allow_all(), false).await;
+        assert_eq!(probe.intercepted, Some(false));
+        let request = probe.upstream.unwrap();
+        assert!(request.contains("Bearer $MSB_KEY"), "{request}");
+        assert!(!request.contains("real-secret-value"), "{request}");
+
+        // The host the secret allows is still inspected and gets the real value.
+        let probe =
+            probe_intercept_scope("example.com", &state, NetworkPolicy::allow_all(), false).await;
+        assert_eq!(probe.intercepted, Some(true));
+        let request = probe.upstream.unwrap();
+        assert!(request.contains("Bearer real-secret-value"), "{request}");
+    }
+
+    #[tokio::test]
+    async fn intercept_scope_never_waives_strict_hostname_policy() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let state = scoped_tls_state(TlsInterceptScope::SecretHosts, host_bound_secret_config());
+        let hostname = NetworkPolicy::none().allow_domain("other.test").unwrap();
+        for (policy, strict, intercepted) in [
+            (hostname.clone(), true, true),
+            (hostname, false, false),
+            // No hostname rule admitted this flow, so there is nothing to verify.
+            (NetworkPolicy::allow_all(), true, false),
+        ] {
+            let probe = probe_intercept_scope("other.test", &state, policy, strict).await;
+            assert_eq!(probe.intercepted, Some(intercepted), "strict={strict}");
+        }
+    }
+
+    #[tokio::test]
+    async fn intercept_scope_keeps_hostname_rules_enforced() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let state = scoped_tls_state(TlsInterceptScope::SecretHosts, host_bound_secret_config());
+        for strict in [false, true] {
+            for policy in [
+                NetworkPolicy::none().allow_domain("example.com").unwrap(),
+                NetworkPolicy::allow_all()
+                    .deny_domain("other.test")
+                    .unwrap(),
+            ] {
+                // The guest expects the server's own certificate for this host,
+                // so a denial closes the connection instead of answering in TLS.
+                let probe = probe_intercept_scope("other.test", &state, policy, strict).await;
+                assert_eq!(
+                    probe,
+                    ScopeProbe {
+                        intercepted: None,
+                        upstream: None
+                    },
+                    "strict={strict}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn intercept_scope_inspects_connections_that_name_no_host() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let state = scoped_tls_state(TlsInterceptScope::SecretHosts, host_bound_secret_config());
+        // An IP server name sends no SNI, so the destination cannot be ruled out
+        // as a secret host. The placeholder is blocked, as with the default.
+        let probe =
+            probe_intercept_scope("127.0.0.1", &state, NetworkPolicy::allow_all(), false).await;
+        assert_eq!(
+            probe,
+            ScopeProbe {
+                intercepted: Some(true),
+                upstream: None
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn intercept_scope_follows_live_secret_updates() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let state = scoped_tls_state(TlsInterceptScope::SecretHosts, host_bound_secret_config());
+        state
+            .secrets
+            .set_allowed_hosts("API_KEY", &["*.other.test".to_owned()])
+            .unwrap();
+
+        let probe =
+            probe_intercept_scope("api.other.test", &state, NetworkPolicy::allow_all(), false)
+                .await;
+        assert_eq!(probe.intercepted, Some(true));
+        let request = probe.upstream.unwrap();
+        assert!(request.contains("Bearer real-secret-value"), "{request}");
+
+        let probe =
+            probe_intercept_scope("example.com", &state, NetworkPolicy::allow_all(), false).await;
+        assert_eq!(probe.intercepted, Some(false));
+        assert!(!probe.upstream.unwrap().contains("real-secret-value"));
     }
 
     #[tokio::test]

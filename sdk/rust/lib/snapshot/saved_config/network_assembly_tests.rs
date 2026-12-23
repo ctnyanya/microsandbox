@@ -4,7 +4,7 @@ use microsandbox_types::snapshot::saved_config::SavedNetworkConfig;
 use microsandbox_types::{
     DnsConfig, DnsConfigPatch, HttpConfigPatch, NetworkRateLimiterConfig,
     NetworkRateLimiterConfigPatch, NetworkSpec, NetworkSpecPatch, OutboundProxy, RateLimiterConfig,
-    TlsConfig, TlsConfigPatch,
+    TlsConfig, TlsConfigPatch, TlsInterceptScope,
 };
 use serde_json::{Value, json};
 
@@ -312,6 +312,49 @@ fn all_recorded_builtin_policy_fields_replace_prior_values() {
     assert_eq!(
         serde_json::to_value(result.tls).unwrap(),
         serde_json::to_value(Some(TlsConfig::default())).unwrap()
+    );
+}
+
+#[test]
+fn saved_intercept_scope_restores_with_approval_and_yields_to_explicit_and_clear() {
+    let tls = |scope: Option<&str>| {
+        let mut tls = json!({"enabled":true,"intercepted_ports":[443],"bypass":[],"verify_upstream":true,
+            "block_quic_on_intercept":true,"upstream_cas":[],"scoped_upstream_cas":[],"scoped_verify_upstream":[]});
+        if let Some(scope) = scope {
+            tls["intercept_scope"] = json!(scope);
+        }
+        saved(json!({"tls": value(tls)}))
+    };
+    let approval = NetworkPolicyApproval::NarrowedTlsInterceptScope;
+    let restore = |source: &SavedNetworkConfig, explicit, clears: &[NetworkPolicyClear]| {
+        let plan = plan(source, &NetworkSpec::default(), &explicit, clears);
+        let approved = plan.selection().required_approvals.contains(&approval);
+        (native(&plan).tls.unwrap().intercept_scope, approved)
+    };
+    let explicit =
+        |scope| NetworkSpecPatch::new().tls(TlsConfigPatch::new().intercept_scope(scope));
+
+    let narrowed = tls(Some("secret-hosts"));
+    assert_eq!(
+        restore(&narrowed, NetworkSpecPatch::new(), &[]),
+        (TlsInterceptScope::SecretHosts, true)
+    );
+    assert_eq!(
+        restore(&narrowed, explicit(TlsInterceptScope::All), &[]),
+        (TlsInterceptScope::All, false)
+    );
+    assert_eq!(
+        restore(
+            &narrowed,
+            NetworkSpecPatch::new(),
+            &[NetworkPolicyClear::TlsInterceptScope]
+        ),
+        (TlsInterceptScope::All, false)
+    );
+    // Captures from before the scope existed inspected every host.
+    assert_eq!(
+        restore(&tls(None), NetworkSpecPatch::new(), &[]),
+        (TlsInterceptScope::All, false)
     );
 }
 
