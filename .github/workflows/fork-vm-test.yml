@@ -169,7 +169,7 @@ jobs:
             echo "MSB_AGENTD_PATH=$GITHUB_WORKSPACE/build/agentd"
           } >> "$GITHUB_ENV"
           echo "$GITHUB_WORKSPACE/build" >> "$GITHUB_PATH"
-      - name: Existing TLS integration tests
+      - name: TLS integration tests
         run: |
           export MSB_TEST_ISOLATE_HOME=1
           cache="$RUNNER_TEMP/msb-cache"; mkdir -p "$cache"
@@ -182,6 +182,9 @@ jobs:
             --workspace-remap "$GITHUB_WORKSPACE" --run-ignored=only --no-fail-fast \
             -E 'binary(=integration) & (test(/^tls_intercept::/) or test(/^tls::/))' \
             --test-threads 4
-      - name: Reproduce the Docker failure
+      - name: Docker scenarios with and without the scope
         if: ${{ !cancelled() }}
         run: bash .github/fork-docker-repro.sh
+      - name: Released version meets the new setting
+        if: ${{ !cancelled() }}
+        run: bash .github/fork-old-version-check.sh
