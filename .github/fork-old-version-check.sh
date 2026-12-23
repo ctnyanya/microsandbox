@@ -19,7 +19,7 @@ expect() { # DESCRIPTION EXPECTED_EXIT REGEX COMMAND...
   else
     echo "FAIL  $description"; FAILED=1
   fi
-  echo "$out" | grep -v INFO | tail -6 | sed "s/^/        /"; echo "        exit=$code"
+  echo "$out" | grep -v INFO | tail -8 | sed "s/^/        /"; echo "        exit=$code"
 }
 
 printf 'image: %s\nnetwork:\n  tls:\n    enabled: true\n    intercept_scope: secret-hosts\n' "$IMAGE" > "$OLD/new.yaml"
@@ -30,13 +30,13 @@ expect "new CLI without the scope still works with an old runtime" 0 'started' \
 expect "old CLI refuses the flag" nonzero 'tls-intercept-scope' \
   env MSB_PATH="$OLD_MSB" "$OLD_MSB" run --name old-flag --replace "${SECRET[@]}" --tls-intercept-scope secret-hosts "$IMAGE" -- true
 expect "old CLI refuses the configuration file" nonzero 'invalid sandbox configuration' \
-  env MSB_PATH="$OLD_MSB" "$OLD_MSB" run --name old-yaml --replace --conf "$OLD/new.yaml" -- true
+  env MSB_HOME="$OLD/home" MSB_PATH="$OLD_MSB" "$OLD_MSB" run --name old-yaml --replace --conf "$OLD/new.yaml" -- true
 expect "new CLI accepts the configuration file" 0 'started' \
   msb run --name new-yaml --replace --conf "$OLD/new.yaml" -- echo started
 expect "new CLI saves a sandbox with the scope" 0 'started' \
   msb run --name saved-scope --replace "${SECRET[@]}" --tls-intercept-scope secret-hosts "$IMAGE" -- echo started
 msb inspect saved-scope --format json 2>/dev/null | grep -m1 -A0 intercept_scope
-expect "old CLI refuses to open the saved sandbox" nonzero 'm20261223_000001_tls_intercept_scope' \
+expect "old CLI refuses to open the saved sandbox" nonzero 'Update your SDK and msb.*unrecognized migration history' \
   env MSB_PATH="$OLD_MSB" "$OLD_MSB" start saved-scope
 expect "new CLI still opens it" 0 '' msb start saved-scope
 msb rm -f saved-scope old-runtime old-runtime-default old-flag old-yaml new-yaml >/dev/null 2>&1
